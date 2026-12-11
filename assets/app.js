@@ -25,7 +25,7 @@
   const fmtDateTime = (d) => (d ? new Date(d).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—')
 
   // ───── layout (static markup only) ─────
-  const NAV = [['index.html', 'Accueil'], ['telecharger.html', 'Télécharger'], ['support.html', 'Support']]
+  const NAV = [['index.html', 'Accueil'], ['tarifs.html', 'Tarifs'], ['telecharger.html', 'Télécharger'], ['support.html', 'Support']]
   function layout() {
     document.body.prepend(h('div', { class: 'space', 'aria-hidden': 'true' }))
     const here = location.pathname.split('/').pop() || 'index.html'
@@ -81,6 +81,24 @@
   const busy = async (btn, fn) => { btn.disabled = true; try { return await fn() } finally { btn.disabled = false } }
 
   async function session() { if (!sb) return null; const { data } = await sb.auth.getSession(); return data.session }
+
+  // ───── plans (paid through Stripe, in the browser only) ─────
+  const PLAN_NAME = { lite: 'Lite', standard: 'Standard', lifetime: 'À vie' }
+  async function myPlan() { const { data, error } = await sb.rpc('my_plan'); if (error) throw error; return data || {} }
+  // Edge Function `billing`: returns the Stripe page to open (Checkout or Customer Portal)
+  async function billing(body) {
+    const { data, error } = await sb.functions.invoke('billing', { body })
+    if (error) {
+      let j = null; try { j = await error.context.json() } catch {}
+      const code = j && j.error
+      throw new Error(code === 'already-subscribed' ? 'Vous avez déjà un abonnement : changez de plan depuis Mon compte > Gérer mon abonnement.'
+        : code === 'already-lifetime' ? 'Vous avez déjà Stroy à vie.'
+        : code === 'no-customer' ? 'Aucun abonnement à gérer pour ce compte.'
+        : 'Le service de paiement ne répond pas. Réessayez dans un instant.')
+    }
+    if (!data || !/^https:\/\/(checkout|billing)\.stripe\.com\//.test(data.url)) throw new Error('Le service de paiement ne répond pas. Réessayez dans un instant.')
+    location.assign(data.url)
+  }
   async function refreshNav() {
     const s = await session()
     const a = $('#nav-account')
@@ -104,6 +122,15 @@
 
   pages.download = async () => {
     const btn = $('#dl-btn'), info = $('#dl-info')
+    // a plan is required: signed-out -> sign in, no plan -> pricing
+    const need = (why, href, label) => { $('#dl-need').classList.remove('hidden'); say($('#dl-why'), why); const a = $('#dl-go'); a.href = href; a.textContent = label; info.textContent = '' }
+    if (!sb) { need('Le service des comptes Stroy n\'est pas encore en ligne. Réessayez bientôt.', 'index.html', 'Accueil'); return }
+    if (!(await session())) return need('Connectez-vous ou créez un compte, puis choisissez un plan pour télécharger Stroy.', 'connexion.html?suite=telecharger', 'Se connecter')
+    let plan = null
+    try { plan = (await myPlan()).plan } catch { return need('Impossible de vérifier votre plan. Réessayez dans un instant.', 'telecharger.html', 'Réessayer') }
+    if (!plan) return need('Choisissez un plan pour télécharger Stroy.', 'tarifs.html', 'Voir les plans')
+    $('#dl-ok').classList.remove('hidden')
+    btn.href = 'https://github.com/samydu78/stroy-releases/releases/latest'
     try {
       const r = await fetch('https://api.github.com/repos/samydu78/stroy-releases/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
       if (!r.ok) throw new Error(String(r.status))
@@ -111,13 +138,43 @@
       const asset = (rel.assets || []).find((a) => /^Stroy-Setup-[\d.]+\.exe$/.test(a.name))
       if (!asset || !/^https:\/\/github\.com\//.test(asset.browser_download_url)) throw new Error('asset')
       btn.href = asset.browser_download_url
-      info.textContent = `Version ${String(rel.tag_name || '').replace(/^v/, '')} · ${(asset.size / 1e6).toFixed(0)} Mo · publiée le ${fmtDate(rel.published_at)}`
+      info.textContent = `Plan ${PLAN_NAME[plan]} · version ${String(rel.tag_name || '').replace(/^v/, '')} · ${(asset.size / 1e6).toFixed(0)} Mo · publiée le ${fmtDate(rel.published_at)}`
     } catch { info.textContent = 'Dernière version disponible sur la page des versions.' }
+  }
+
+  // where to go after sign-in (?suite=admin|tarifs|telecharger, &plan=lite|standard|lifetime)
+  const next = () => {
+    const q = new URLSearchParams(location.search), s = q.get('suite'), pl = q.get('plan')
+    if (s === 'admin') return 'admin.html'
+    if (s === 'telecharger') return 'telecharger.html'
+    if (s === 'tarifs') return 'tarifs.html' + (/^(lite|standard|lifetime)$/.test(pl || '') ? '?plan=' + pl : '')
+    return 'compte.html'
+  }
+  pages.pricing = async () => {
+    const m = $('#pl-msg'), q = new URLSearchParams(location.search)
+    if (q.get('paiement') === 'annule') say(m, 'Paiement annulé : aucun montant n\'a été prélevé.')
+    if (!sb) { $$('[data-buy]').forEach((b) => (b.disabled = true)); return say(m, 'Le paiement n\'est pas encore ouvert. Réessayez bientôt.', 'err') }
+    const s = await session()
+    let current = null
+    if (s) { try { current = (await myPlan()).plan } catch {} }
+    $$('[data-buy]').forEach((b) => {
+      const k = b.dataset.buy
+      if (current === k || current === 'lifetime') { b.textContent = current === k ? 'Votre plan actuel' : 'Inclus dans votre plan'; b.disabled = true; b.closest('.plan').classList.toggle('current', current === k); return }
+      if (current && k !== 'lifetime') b.textContent = 'Changer pour ' + PLAN_NAME[k]
+      b.addEventListener('click', () => busy(b, async () => {
+        if (!s) return location.assign('connexion.html?suite=tarifs&plan=' + k + '#inscription')
+        say(m, 'Ouverture de la page de paiement sécurisée…')
+        try { await billing(current && k !== 'lifetime' ? { action: 'portal' } : { action: 'checkout', plan: k }) } catch (e) { say(m, e.message, 'err') }
+      }))
+    })
+    // came back from sign-in with a chosen plan: go straight to payment
+    const want = q.get('plan')
+    if (s && !current && /^(lite|standard|lifetime)$/.test(want || '')) { const b = $(`[data-buy="${want}"]`); if (b) b.click() }
   }
 
   pages.login = async () => {
     if (!sb) return notConfigured('.narrow')
-    if (await session()) return location.replace('compte.html')
+    if (await session()) return location.replace(next())
     const tabs = $$('.tabs button'), fIn = $('#f-signin'), fUp = $('#f-signup')
     const show = (which) => { tabs.forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === which))); fIn.classList.toggle('hidden', which !== 'in'); fUp.classList.toggle('hidden', which !== 'up') }
     tabs.forEach((t) => t.addEventListener('click', () => show(t.dataset.tab)))
@@ -126,7 +183,7 @@
       say(m, 'Connexion…')
       const { error } = await sb.auth.signInWithPassword({ email: $('#in-email').value.trim(), password: $('#in-pass').value })
       if (error) return say(m, fr(error), 'err')
-      location.replace(new URLSearchParams(location.search).get('suite') === 'admin' ? 'admin.html' : 'compte.html')
+      location.replace(next())
     }) })
     fUp.addEventListener('submit', (e) => { e.preventDefault(); const m = $('#up-msg'); busy(e.submitter || $('button', fUp), async () => {
       const pass = $('#up-pass').value
@@ -190,6 +247,37 @@
       $('#p-bio').value = prof.bio || ''
       $('#a-since').textContent = 'Membre depuis le ' + fmtDate(prof.created_at) + (prof.last_version ? ' · Stroy ' + prof.last_version + ' sur votre PC' : '')
     }
+    // plan
+    ;(async () => {
+      const pm = $('#pl-msg')
+      if (new URLSearchParams(location.search).get('paiement') === 'ok') say(pm, 'Paiement reçu, merci ! Votre plan s\'active en quelques secondes.', 'ok')
+      let p = {}
+      for (let i = 0; i < (new URLSearchParams(location.search).get('paiement') === 'ok' ? 10 : 1); i++) { // the Stripe webhook can take a few seconds
+        try { p = await myPlan() } catch { p = {} }
+        if (p.plan) break
+        await new Promise((r) => setTimeout(r, 2000))
+      }
+      if (!p.plan) {
+        $('#pl-name').textContent = p.status === 'past_due' ? 'Paiement en échec : mettez à jour votre carte.' : 'Aucun plan actif.'
+        $('#pl-choose').classList.remove('hidden')
+        if (p.stored_plan && p.stored_plan !== 'lifetime') $('#pl-portal').classList.remove('hidden')
+      } else {
+        $('#pl-name').textContent = 'Plan ' + PLAN_NAME[p.plan]
+        $('#pl-dl').classList.remove('hidden')
+        if (p.plan !== 'lifetime') {
+          $('#pl-portal').classList.remove('hidden')
+          $('#pl-detail').textContent = (p.cancel_at_period_end ? 'Résilié : accès jusqu\'au ' : 'Renouvellement le ') + fmtDate(p.period_end) + (p.status === 'past_due' ? ' · paiement en échec, mettez à jour votre carte' : '')
+        } else $('#pl-detail').textContent = 'Acheté une fois pour toutes. Merci !'
+        if (p.plan === 'lite') {
+          const used = Math.min(p.used_today || 0, 7200)
+          $('#pl-detail').textContent += ` · Aujourd'hui : ${Math.floor(used / 60)} min utilisées sur 120`
+          $('#pl-meter').classList.remove('hidden'); $('#pl-bar').style.width = Math.round((used / 7200) * 100) + '%'
+          $('#pl-choose').textContent = 'Passer à Standard'; $('#pl-choose').classList.remove('hidden')
+        }
+      }
+      $('#pl-portal').addEventListener('click', (e) => busy(e.target, async () => { say(pm, 'Ouverture du portail sécurisé…'); try { await billing({ action: 'portal' }) } catch (er) { say(pm, er.message, 'err') } }))
+    })()
+
     // re-check the current password before sensitive changes
     const recheck = async (pass) => !(await sb.auth.signInWithPassword({ email: user.email, password: pass })).error
 
@@ -255,6 +343,8 @@
       if (error) return say($('#ov-msg'), fr(error), 'err')
       const stats = [['Utilisateurs', o.users], ['Nouveaux (7 j)', o.new_7d], ['Nouveaux (30 j)', o.new_30d], ['Actifs (30 j)', o.active_30d], ['Suspendus', o.suspended], ['Rapports ouverts', o.open_reports]]
       $('#stats').replaceChildren(...stats.map(([t, v]) => h('div', { class: 'panel stat' }, h('b', {}, String(v ?? 0)), h('span', {}, t))))
+      const { data: pl } = await sb.rpc('admin_plans')
+      if (pl) $('#plan-stats').replaceChildren(...[['Lite', pl.lite], ['Standard', pl.standard], ['À vie', pl.lifetime], ['Résiliés (fin de mois)', pl.canceling], ['Paiement en échec', pl.past_due], ['Revenu mensuel estimé', ((pl.lite * 6.99 + pl.standard * 11.99).toFixed(2).replace('.', ',') + ' €')]].map(([t, v]) => h('div', { class: 'panel stat' }, h('b', {}, String(v ?? 0)), h('span', {}, t))))
       const vers = Object.entries(o.versions || {}).sort((a, b) => b[1] - a[1])
       $('#versions').replaceChildren(...vers.map(([v, c]) => h('span', { class: 'pill', style: 'margin:0 6px 6px 0' }, `${v === '?' ? 'jamais lancé' : 'v' + v} · ${c}`)))
       const L = o.launches_30d || [], max = Math.max(1, ...L.map((x) => x.launches))
@@ -268,7 +358,7 @@
       $('#u-body').replaceChildren(...data.map((u) => h('tr', {},
         h('td', {}, u.email), h('td', {}, u.display_name || '—'), h('td', {}, fmtDate(u.created_at)),
         h('td', {}, u.email_confirmed ? h('span', { class: 'pill green' }, 'vérifiée') : h('span', { class: 'pill' }, 'en attente')),
-        h('td', {}, u.last_version ? 'v' + u.last_version : '—'), h('td', {}, fmtDate(u.last_seen)),
+        h('td', {}, u.last_version ? 'v' + u.last_version : '—'), h('td', {}, u.plan ? h('span', { class: 'pill green' }, PLAN_NAME[u.plan]) : '—'), h('td', {}, fmtDate(u.last_seen)),
         h('td', {}, u.suspended ? h('span', { class: 'pill red' }, 'suspendu') : h('span', { class: 'pill green' }, 'actif')),
         h('td', {}, u.id === s.user.id ? '' : h('button', { class: 'btn btn-sm ' + (u.suspended ? '' : 'btn-ghost'), onclick: async (e) => {
           if (!confirm(`${u.suspended ? 'Réactiver' : 'Suspendre'} le compte ${u.email} ?`)) return
@@ -291,7 +381,7 @@
     }
     const audit = async () => {
       const { data } = await sb.rpc('admin_audit_log', { p_limit: 50 })
-      const T = { overview: 'statistiques consultées', list_users: 'comptes consultés', suspend: 'compte suspendu', reactivate: 'compte réactivé', list_reports: 'rapports consultés', report_status: 'rapport modifié', setting: 'réglage modifié' }
+      const T = { plans: 'plans consultés', overview: 'statistiques consultées', list_users: 'comptes consultés', suspend: 'compte suspendu', reactivate: 'compte réactivé', list_reports: 'rapports consultés', report_status: 'rapport modifié', setting: 'réglage modifié' }
       $('#au-body').replaceChildren(...(data || []).map((a) => h('tr', {}, h('td', {}, fmtDateTime(a.at)), h('td', {}, a.admin_email || '—'), h('td', {}, T[a.action] || a.action), h('td', { class: 'wrap' }, a.target || ''))))
     }
     const settings = async () => {

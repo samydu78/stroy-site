@@ -15,9 +15,13 @@
 </head>
 <body data-page="account">
 <main>
-<section class="narrow u14">
+<section class="narrow u16">
   <div class="panel"><h2>Mon compte</h2><p class="sub"><span id="a-email"></span></p><p class="small" id="a-since"></p>
     <div class="row"><button class="btn btn-ghost btn-sm" id="b-logout" type="button">Se déconnecter</button><button class="btn btn-ghost btn-sm" id="b-logout-all" type="button">Se déconnecter de tous les appareils</button></div></div>
+  <div class="panel" id="plan-box"><h2>Mon plan</h2><p class="sub" id="pl-name">Vérification…</p><p class="small" id="pl-detail"></p>
+    <div class="meter hidden" id="pl-meter"><i id="pl-bar"></i></div>
+    <div class="row"><a class="btn hidden" id="pl-choose" href="tarifs.html">Choisir un plan</a><button class="btn btn-ghost hidden" id="pl-portal" type="button">Gérer mon abonnement</button><a class="btn btn-ghost hidden" id="pl-dl" href="telecharger.html">Télécharger Stroy</a></div>
+    <p class="msg" id="pl-msg" role="status" aria-live="polite"></p></div>
   <form class="panel" id="f-profile" novalidate><h2>Profil</h2>
     <label for="p-name">Nom affiché</label><input id="p-name" maxlength="60" autocomplete="nickname">
     <label for="p-bio">À propos</label><textarea id="p-bio" maxlength="500"></textarea>
